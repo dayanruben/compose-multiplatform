@@ -29,6 +29,7 @@ import org.gradle.process.ExecResult
 import org.gradle.work.ChangeType
 import org.gradle.work.DisableCachingByDefault
 import org.gradle.work.InputChanges
+import org.jetbrains.compose.desktop.application.dsl.AotConfiguration
 import org.jetbrains.compose.desktop.application.dsl.FileAssociation
 import org.jetbrains.compose.desktop.application.dsl.MacOSSigningSettings
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
@@ -44,6 +45,8 @@ import org.jetbrains.compose.desktop.application.internal.NoCertificateSigner
 import org.jetbrains.compose.desktop.application.internal.PlistKeys
 import org.jetbrains.compose.desktop.application.internal.SKIKO_LIBRARY_PATH
 import org.jetbrains.compose.desktop.application.internal.cliArg
+import org.jetbrains.compose.desktop.application.internal.executeAotTrainingRun
+import org.jetbrains.compose.desktop.application.internal.restoreDmgModificationTimes
 import org.jetbrains.compose.desktop.application.internal.files.FileCopyingProcessor
 import org.jetbrains.compose.desktop.application.internal.files.MacJarSignFileCopyingProcessor
 import org.jetbrains.compose.desktop.application.internal.files.SimpleFileCopyingProcessor
@@ -156,6 +159,13 @@ abstract class AbstractJPackageTask @Inject constructor(
     @get:Input
     @get:Optional
     val launcherJvmArgs: ListProperty<String> = objects.listProperty(String::class.java)
+
+    /**
+     * The AOT configuration; only applicable to [TargetFormat.AppImage] and [TargetFormat.Dmg].
+     */
+    @get:Input
+    @get:Optional
+    internal val aotConfig: Property<AotConfiguration> = objects.property()
 
     @get:Input
     val packageName: Property<String> = objects.property()
@@ -645,9 +655,43 @@ abstract class AbstractJPackageTask @Inject constructor(
 
     override fun checkResult(result: ExecResult) {
         super.checkResult(result)
+        // The archive must be created before the app is (re-)signed in modifyRuntimeOnMacOsIfNeeded, as adding it
+        // invalidates the signature.
+        createAotArchiveIfNeeded()
         modifyRuntimeOnMacOsIfNeeded()
+        restoreDmgModificationTimesIfNeeded()
         val outputFile = findOutputFileOrDir(destinationDir.ioFile, targetFormat)
         logger.lifecycle("The distribution is written to ${outputFile.canonicalPath}")
+    }
+
+    /**
+     * `jpackage` doesn't preserve the modification times of the app's files when creating a DMG, which causes the JVM
+     * to reject the class archive created by the AOT training run, so restore them.
+     *
+     * See https://youtrack.jetbrains.com/issue/JBR-10872/jpackage-doesnt-preserve-file-modification-times-when-creating-a-DMG
+     */
+    private fun restoreDmgModificationTimesIfNeeded() {
+        if (currentOS != OS.MacOS || targetFormat != TargetFormat.Dmg) return
+        val aotConfig = aotConfig.orNull ?: return
+        if (!aotConfig.mode.needsTrainingRun) return
+
+        runExternalTool.restoreDmgModificationTimes(
+            dmg = findOutputFileOrDir(destinationDir.ioFile, targetFormat),
+            appDir = appImage.ioFile.resolve("${packageName.get()}.app"),
+            workDir = workingDir.ioFile.resolve("restoreDmgModificationTimes")
+        )
+    }
+
+    private fun createAotArchiveIfNeeded() {
+        if (targetFormat != TargetFormat.AppImage) return
+        val aotConfig = aotConfig.orNull ?: return
+        if (!aotConfig.mode.needsTrainingRun) return
+
+        execOperations.executeAotTrainingRun(
+            appImageRootDir = destinationDir.get(),
+            packageName = packageName.get(),
+            aotConfig = aotConfig
+        )
     }
 
     private fun modifyRuntimeOnMacOsIfNeeded() {
@@ -661,6 +705,17 @@ abstract class AbstractJPackageTask @Inject constructor(
             target = runtimeDir.resolve("Contents/embedded.provisionprofile"),
             overwrite = true
         )
+
+        // Add the file associations' icons.
+        if (iconMapping.isNotEmpty()) {
+            for ((originalIcon, newIcon) in iconMapping) {
+                if (originalIcon.exists()) {
+                    newIcon.ensureParentDirsCreated()
+                    originalIcon.copyTo(newIcon)
+                }
+            }
+        }
+
         val appEntitlementsFile = macEntitlementsFile.ioFileOrNull
         val runtimeEntitlementsFile = macRuntimeEntitlementsFile.ioFileOrNull
 
@@ -676,15 +731,6 @@ abstract class AbstractJPackageTask @Inject constructor(
 
         macSigner.sign(runtimeDir, runtimeEntitlementsFile, forceEntitlements = true)
         macSigner.sign(appDir, appEntitlementsFile, forceEntitlements = true)
-        
-        if (iconMapping.isNotEmpty()) {
-            for ((originalIcon, newIcon) in iconMapping) {
-                if (originalIcon.exists()) {
-                    newIcon.ensureParentDirsCreated()
-                    originalIcon.copyTo(newIcon)
-                }
-            }
-        }
     }
 
     override fun initState() {

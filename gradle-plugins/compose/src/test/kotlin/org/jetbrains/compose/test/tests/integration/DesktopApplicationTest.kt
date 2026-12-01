@@ -36,7 +36,6 @@ import org.junit.jupiter.api.Test
 import java.io.File
 import java.util.*
 import java.util.jar.JarFile
-import kotlin.test.Ignore
 import kotlin.test.assertTrue
 
 class DesktopApplicationTest : GradlePluginTestBase() {
@@ -182,6 +181,7 @@ class DesktopApplicationTest : GradlePluginTestBase() {
             checkImageAfterBuild()
             assertNotEqualTextFiles(file("main-methods.actual.txt"), file("main-methods.expected.txt"))
         }
+        checkMacAppSignatureIsValid(release = true)
     }
 
     @Test
@@ -209,6 +209,7 @@ class DesktopApplicationTest : GradlePluginTestBase() {
             val jarsCount = appDir.listFiles()?.count { it.name.endsWith(".jar", ignoreCase = true) } ?: 0
             assert(jarsCount == 1)
         }
+        checkMacAppSignatureIsValid(release = true)
     }
 
     private val testPackageAppDirSubPath: String
@@ -249,6 +250,7 @@ class DesktopApplicationTest : GradlePluginTestBase() {
                 assertTrue(jars.isNotEmpty(), "No jars in the synced distributable at $appDir")
             }
         }
+        checkMacAppSignatureIsValid(release = true)
 
         // Check that there are no problems in Gradle's validation of task outputs (e.g. implicit dependencies)
         gradle(":clean", ":createReleaseDistributable", ":packageReleaseDistributionForCurrentOS").checks {
@@ -347,6 +349,7 @@ class DesktopApplicationTest : GradlePluginTestBase() {
             check.taskSuccessful(":package${ext.uppercaseFirstChar()}")
             check.taskSuccessful(":packageDistributionForCurrentOS")
         }
+        checkMacAppSignatureIsValid(release = false)
     }
 
     @Test
@@ -354,8 +357,6 @@ class DesktopApplicationTest : GradlePluginTestBase() {
         testPackageJvmDistributions()
     }
 
-    // TODO remove @Ignore with the fix in https://youtrack.jetbrains.com/issue/CMP-10914
-    @Ignore
     @Test
     fun testFontStripping() =
         // JBR25 comes with bundled fonts, so we can check stripping them on it
@@ -365,15 +366,25 @@ class DesktopApplicationTest : GradlePluginTestBase() {
                 javaVersion = 25,
                 extraConfig = """
                     nativeDistributions {
-                        stripJreFonts = true
+                        stripJreFonts = false
                     }
                 """.replaceIndent("    ") + "\n"
             )
         ) {
-            gradle(":createRuntimeImage")
             val runtimeDir = file("build/compose/tmp/main/runtime")
+            val fontsDir = runtimeDir.resolve("lib/fonts")
+
+            // Make sure the fonts are present without stripping, to avoid a false positive
+            gradle(":createRuntimeImage")
             assertTrue(runtimeDir.isDirectory)
-            assertFalse(runtimeDir.list()!!.contains("fonts"))
+            assertTrue(fontsDir.isDirectory, "Expected fonts in the runtime when stripJreFonts = false")
+
+            file("build.gradle").modify {
+                it.replace("stripJreFonts = false", "stripJreFonts = true")
+            }
+            gradle(":createRuntimeImage")
+            assertTrue(runtimeDir.isDirectory)
+            assertFalse(fontsDir.exists(), "Expected runtime fonts to be stripped")
         }
 
     private fun customJdkProject(
@@ -512,6 +523,7 @@ class DesktopApplicationTest : GradlePluginTestBase() {
                 val expectedInfoPlistNormalized = expectedInfoPlist.readText().normalized()
                 assertEquals(expectedInfoPlistNormalized, actualInfoPlistNormalized)
             }
+            checkMacAppSignatureIsValid(release = false)
         }
     }
 
@@ -843,18 +855,20 @@ class DesktopApplicationTest : GradlePluginTestBase() {
         fun testPackageAndRun(release: Boolean) {
             val releaseTag = if (release) "Release" else ""
             val packageTaskName = ":package${releaseTag}DistributionForCurrentOS"
-            val createAotArchiveTaskName = ":create${releaseTag}AotArchive"
+            val createDistributableImplTaskName = ":create${releaseTag}DistributableImpl"
             val runDistributableTaskName = ":run${releaseTag}Distributable"
             gradle(packageTaskName).checks {
                 check.taskSuccessful(packageTaskName)
-                check.taskSuccessful(createAotArchiveTaskName)
+                check.taskSuccessful(createDistributableImplTaskName)
                 check.logContains("[cds] Dumping shared data to file")
                 check.logContains("Running app to create archive: true")
             }
+            checkMacAppSignatureIsValid(release)
+            checkMacAppRunsFromDmg(release)
 
             gradle(runDistributableTaskName).checks {
                 check.taskSuccessful(runDistributableTaskName)
-                check.taskUpToDate(createAotArchiveTaskName)
+                check.taskUpToDate(createDistributableImplTaskName)
                 check.logContainsMatch(appCdsLoggedArchivePathRegex)
                 check.logContains("Running app to create archive: false")
                 check.logDoesntContain("[cds] Specified shared archive not found")
@@ -873,13 +887,14 @@ class DesktopApplicationTest : GradlePluginTestBase() {
         fun testPackageAndRun(release: Boolean) {
             val releaseTag = if (release) "Release" else ""
             val createDistributableTaskName = ":create${releaseTag}Distributable"
-            val createAotArchiveTaskName = ":create${releaseTag}AotArchive"
+            val createDistributableImplTaskName = ":create${releaseTag}DistributableImpl"
             gradle(createDistributableTaskName).checks {
                 check.taskSuccessful(createDistributableTaskName)
-                check.taskSuccessful(createAotArchiveTaskName)
+                check.taskSuccessful(createDistributableImplTaskName)
                 check.logContains("[cds] Dumping shared data to file")
                 check.logContains("Running app to create archive: true")
             }
+            checkMacAppSignatureIsValid(release)
         }
 
         testPackageAndRun(release = true)
@@ -898,7 +913,7 @@ class DesktopApplicationTest : GradlePluginTestBase() {
 
         gradle(":syncReleaseDistributable").checks {
             check.taskSuccessful(":createReleaseDistributable")
-            check.taskSuccessful(":createReleaseAotArchive")
+            check.taskSuccessful(":createReleaseDistributableImpl")
             check.taskSuccessful(":syncReleaseDistributable")
 
             val syncedDir = file("build/syncedReleaseDistributable")
@@ -920,19 +935,21 @@ class DesktopApplicationTest : GradlePluginTestBase() {
         fun testPackageAndRun(release: Boolean) {
             val releaseTag = if (release) "Release" else ""
             val packageTaskName = ":package${releaseTag}DistributionForCurrentOS"
-            val createAotArchiveTaskName = ":create${releaseTag}AotArchive"
+            val createDistributableImplTaskName = ":create${releaseTag}DistributableImpl"
             val runDistributableTaskName = ":run${releaseTag}Distributable"
             gradle(packageTaskName).checks {
                 check.taskSuccessful(packageTaskName)
-                check.taskSuccessful(createAotArchiveTaskName)
+                check.taskSuccessful(createDistributableImplTaskName)
                 check.logContains("[aot] Selected AOTMode=record because AOTCacheOutput is specified")
                 check.logContains("AOTCache creation is complete")
                 check.logContains("Running app to create archive: true")
             }
+            checkMacAppSignatureIsValid(release)
+            checkMacAppRunsFromDmg(release)
 
             gradle(runDistributableTaskName).checks {
                 check.taskSuccessful(runDistributableTaskName)
-                check.taskUpToDate(createAotArchiveTaskName)
+                check.taskUpToDate(createDistributableImplTaskName)
                 check.logContains("[aot] Opened AOT cache")
                 check.logContains("[aot] Using AOT-linked classes: true")
                 check.logContains("Running app to create archive: false")
@@ -947,17 +964,74 @@ class DesktopApplicationTest : GradlePluginTestBase() {
         fun testPackageAndRun(release: Boolean) {
             val releaseTag = if (release) "Release" else ""
             val createDistributableTaskName = ":create${releaseTag}Distributable"
-            val createAotArchiveTaskName = ":create${releaseTag}AotArchive"
+            val createDistributableImplTaskName = ":create${releaseTag}DistributableImpl"
             gradle(createDistributableTaskName).checks {
                 check.taskSuccessful(createDistributableTaskName)
-                check.taskSuccessful(createAotArchiveTaskName)
+                check.taskSuccessful(createDistributableImplTaskName)
                 check.logContains("[aot] Selected AOTMode=record because AOTCacheOutput is specified")
                 check.logContains("AOTCache creation is complete")
                 check.logContains("Running app to create archive: true")
             }
+            checkMacAppSignatureIsValid(release)
         }
 
         testPackageAndRun(release = true)
+    }
+
+    /**
+     * Checks that the signature of the packaged macOS app is valid, if the app is signed.
+     *
+     * Note that without a signing identity, the app is signed ad hoc on Apple Silicon, but is left unsigned on Intel.
+     */
+    private fun TestProject.checkMacAppSignatureIsValid(release: Boolean) {
+        if (currentOS != OS.MacOS) return
+
+        val appImageRootDir = file("build/compose/binaries/main${if (release) "-release" else ""}/app")
+        val appDir = appImageRootDir.listFiles { file -> file.name.endsWith(".app") }!!.single()
+
+        // A signed bundle always has the seal of its resources.
+        // Note that removing the signature deletes the file, but leaves the (empty) _CodeSignature directory.
+        if (!appDir.resolve("Contents/_CodeSignature/CodeResources").isFile) return
+
+        val result = runProcess(
+            tool = MacUtils.codesign,
+            args = listOf("--verify", "--deep", "--strict", "--verbose", appDir.absolutePath),
+            checkExitCodeIsNormal = false
+        )
+        assertEquals(0, result.exitCode, "Invalid app signature:\n${result.err}")
+    }
+
+    /**
+     * Checks that the macOS app runs from the packaged DMG.
+     *
+     * The test project is configured with `exitAppOnAotFailure = true`, so this also checks that the app's class
+     * archive can be used when the app is installed from the DMG.
+     */
+    private fun TestProject.checkMacAppRunsFromDmg(release: Boolean) {
+        if (currentOS != OS.MacOS) return
+
+        val dmgDir = file("build/compose/binaries/main${if (release) "-release" else ""}/dmg")
+        val dmg = dmgDir.listFiles { file -> file.extension == "dmg" }!!.single()
+        val mountPoint = file("build/dmg-mount").apply { mkdirs() }
+        runProcess(
+            tool = MacUtils.hdiutil,
+            args = listOf("attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mountPoint.absolutePath, dmg.absolutePath)
+        )
+        try {
+            val appDir = mountPoint.listFiles { file -> file.name.endsWith(".app") }!!.single()
+            val result = runProcess(
+                tool = appDir.resolve("Contents/MacOS/${appDir.nameWithoutExtension}"),
+                args = emptyList(),
+                checkExitCodeIsNormal = false
+            )
+            assertEquals(0, result.exitCode, "Running the app from the DMG failed:\n${result.out}\n${result.err}")
+            assertTrue(
+                "Running app to create archive: false" in result.out,
+                "Unexpected output when running the app from the DMG:\n${result.out}"
+            )
+        } finally {
+            runProcess(tool = MacUtils.hdiutil, args = listOf("detach", mountPoint.absolutePath))
+        }
     }
 
     private fun TestProject.enableJoinOutputJars() {
